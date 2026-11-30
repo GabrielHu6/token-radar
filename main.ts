@@ -99,6 +99,27 @@ function copyFiles(from: string, to: string): string[] {
   return copied;
 }
 
+/**
+ * The dashboard is part of the hand-in, so make sure its three files are
+ * actually there before the run copies them: a missing index.html, app.css
+ * or app.js would ship a broken dashboard and only fail at the gate.
+ * Each file must exist, be a regular file and hold at least one byte.
+ */
+function dashboardIssue(): string | null {
+  for (const name of ['index.html', 'app.css', 'app.js']) {
+    const path = join(here, 'dashboard', name);
+    if (!existsSync(path)) return `dashboard/${name} is missing`;
+    if (!statSync(path).isFile()) return `dashboard/${name} is not a file`;
+    if (statSync(path).size === 0) return `dashboard/${name} is empty`;
+  }
+  return null;
+}
+const dashboardProblem = dashboardIssue();
+if (dashboardProblem !== null) {
+  process.stderr.write(`token radar: ${dashboardProblem}\n`);
+  process.exit(2);
+}
+
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
 if (shots.length < 3) {
