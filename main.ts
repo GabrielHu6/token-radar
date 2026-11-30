@@ -82,6 +82,25 @@ if (issue !== null) {
 
 mkdirSync(out, { recursive: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
+
+/**
+ * Read the board back from disk and re-check its shape before anything
+ * else ships: ranks must run 1..N in order and the implied values must
+ * never rise as the rank grows. The model already guarantees both, but
+ * a corrupt write or a bad merge would otherwise slip through silently.
+ */
+const written = JSON.parse(readFileSync(join(out, 'board.json'), 'utf8')) as { rows: { rank: number; implied_value_usd: number }[] };
+for (let i = 0; i < written.rows.length; i += 1) {
+  const row = written.rows[i];
+  if (row.rank !== i + 1) {
+    process.stderr.write(`token radar: board.json row ${i} has rank ${row.rank}, expected ${i + 1}\n`);
+    process.exit(2);
+  }
+  if (i > 0 && row.implied_value_usd > written.rows[i - 1].implied_value_usd) {
+    process.stderr.write(`token radar: board.json values rise at rank ${row.rank}\n`);
+    process.exit(2);
+  }
+}
 writeFileSync(join(out, 'data.js'), dataScript(radar));
 
 /** Copy one directory's regular files into `to`, skipping names that start with a dot. */
