@@ -42,6 +42,37 @@ if (!existsSync(inputFile)) {
 const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
+
+/**
+ * The sealed snapshot is the model's only input, so refuse a malformed one
+ * before it can poison the board: every protocol needs a slug, a name, a
+ * category, at least one chain and a positive TVL, and the watchlist must
+ * name protocols that are actually in the snapshot. A bad row is reported
+ * by slug so the failure points at the input, not at the model.
+ */
+function validateSnapshot(snap: ReturnType<typeof parseSnapshot>): string | null {
+  const seen = new Set<string>();
+  for (const p of snap.protocols) {
+    if (!p.slug || seen.has(p.slug)) return `protocol with a missing or repeated slug: ${p.slug || '(none)'}`;
+    seen.add(p.slug);
+    if (!p.name) return `protocol ${p.slug} has no name`;
+    if (!p.category) return `protocol ${p.slug} has no category`;
+    if (!Array.isArray(p.chains) || p.chains.length === 0) return `protocol ${p.slug} names no chain`;
+    if (!(p.tvl_usd > 0)) return `protocol ${p.slug} has a TVL that is not positive: ${p.tvl_usd}`;
+    if (p.change_7d !== undefined && p.change_7d !== null && !Number.isFinite(p.change_7d)) return `protocol ${p.slug} has a non-finite 7-day change`;
+    if (p.listed_at !== undefined && p.listed_at !== null && p.listed_at.length === 0) return `protocol ${p.slug} has an empty listed_at`;
+  }
+  for (const w of snap.watchlist) {
+    if (!seen.has(w)) return `watchlist names ${w}, which is not in the snapshot`;
+  }
+  if (snap.watchlist.length === 0) return 'the snapshot names no watchlist protocol';
+  return null;
+}
+const snapshotIssue = validateSnapshot(snapshot);
+if (snapshotIssue !== null) {
+  process.stderr.write(`token radar: the snapshot fails validation: ${snapshotIssue}\n`);
+  process.exit(2);
+}
 const { board, radar } = buildRadar(snapshot);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
@@ -81,10 +112,62 @@ for (const name of shots) {
   }
 }
 
+/**
+ * A screenshot the gate refuses wastes the whole run, so check each one
+ * here instead of finding out at submission: a PNG under 512 KiB whose
+ * long edge is at most 1440 px and whose short edge is at least 800 px.
+ * The width and height sit at bytes 16-23 of the PNG header, big-endian,
+ * after the 8-byte signature and the 8-byte IHDR length-and-type.
+ */
+const SHOT_MAX_BYTES = 524_288;
+const SHOT_LONG_EDGE = 1440;
+const SHOT_SHORT_EDGE = 800;
+function shotIssue(name: string): string | null {
+  const path = join(here, 'screenshots', name);
+  const bytes = readFileSync(path);
+  if (bytes.length > SHOT_MAX_BYTES) return `screenshots/${name} is ${bytes.length} bytes, over the 512 KiB cap`;
+  if (bytes.length < 33 || bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) {
+    return `screenshots/${name} is not a PNG file`;
+  }
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  const longEdge = Math.max(width, height);
+  const shortEdge = Math.min(width, height);
+  if (longEdge > SHOT_LONG_EDGE) return `screenshots/${name} is ${width}x${height}: the long edge is over 1440 px`;
+  if (shortEdge < SHOT_SHORT_EDGE) return `screenshots/${name} is ${width}x${height}: the short edge is under 800 px`;
+  return null;
+}
+for (const name of shots) {
+  const issue = shotIssue(name);
+  if (issue !== null) {
+    process.stderr.write(`token radar: ${issue}\n`);
+    process.exit(1);
+  }
+}
+
 // The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
 writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
 
+/**
+ * The run's own summary, printed after the dossier so a human can see at a
+ * glance what the board says without opening board.json: the top 5 rows by
+ * implied launch value, each with its rank, slug, value and whether it is
+ * on the watchlist, plus the watchlist coverage the gate checks.
+ */
+function topSummary(): string {
+  const lines: string[] = [];
+  for (const row of board.slice(0, 5)) {
+    const value = `$${row.implied_value_usd.toLocaleString('en-US')}`;
+    const mark = row.on_watchlist ? 'watchlist' : 'below the floor';
+    lines.push(`  #${row.rank} ${row.slug} ${value} (${mark})`);
+  }
+  const covered = board.filter((r) => r.on_watchlist).length;
+  lines.push(`  watchlist covered: ${covered}/${snapshot.watchlist.length}`);
+  return lines.join('\n');
+}
+
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
+    `token radar: top 5 by implied launch value:\n${topSummary()}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
